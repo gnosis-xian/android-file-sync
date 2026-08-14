@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    需求「八、网络兼容」：
+    1. 允许 HTTP 明文连接，适配局域网自建 WebDAV（Kodbox / Nextcloud 等）场景。
+    2. 同时信任系统证书与用户自行安装的 CA，便于内网私有 CA 场景。
+    3. 自签名证书的「可选信任」在代码层由 WebDavClient 的 allowSelfSigned 开关控制。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

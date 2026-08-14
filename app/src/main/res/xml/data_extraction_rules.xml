@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <!-- 密钥库加密的凭据无法跨设备还原，直接排除 -->
+        <exclude domain="sharedpref" path="webdav_secure_prefs.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="webdav_secure_prefs.xml" />
+    </device-transfer>
+</data-extraction-rules>

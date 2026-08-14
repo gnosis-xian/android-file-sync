@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WebDAV 备份</string>
+
+    <!-- 通知渠道 -->
+    <string name="channel_progress_name">备份进行中</string>
+    <string name="channel_progress_desc">显示备份任务的实时进度</string>
+    <string name="channel_result_name">备份结果</string>
+    <string name="channel_result_desc">备份完成后的结果摘要通知</string>
+</resources>
