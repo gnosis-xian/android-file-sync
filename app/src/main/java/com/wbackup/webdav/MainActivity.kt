@@ -1,5 +1,6 @@
 package com.wbackup.webdav
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -12,6 +13,7 @@ import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.navigation.NavType
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.NavHost
+import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.wbackup.webdav.ui.AppViewModelFactory
@@ -32,8 +34,20 @@ import com.wbackup.webdav.ui.theme.WebDAVBackupTheme
  */
 class MainActivity : ComponentActivity() {
 
+    /** Activity 已存在时点击进度通知走 onNewIntent，需要借助它直接切到进度页 */
+    private var navController: NavHostController? = null
+
     companion object {
         const val EXTRA_OPEN_PROGRESS = "open_progress"
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_PROGRESS, false) &&
+            (application as BackupApp).container.backupEngine.isRunning
+        ) {
+            navController?.navigate(Routes.PROGRESS) { launchSingleTop = true }
+        }
     }
 
     @OptIn(ExperimentalComposeUiApi::class)
@@ -50,9 +64,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             WebDAVBackupTheme {
                 CompositionLocalProvider(LocalViewModelFactory provides factory) {
-                    val navController = rememberNavController()
+                    val controller = rememberNavController()
+                    navController = controller
                     NavHost(
-                        navController = navController,
+                        navController = controller,
                         startDestination = if (startAtProgress) Routes.PROGRESS else Routes.MAIN,
                         // 让 Modifier.testTag 以 resource-id 形式暴露给 UI Automator，
                         // 便于自动化测试稳定定位控件；不影响正式功能与无障碍语义。
@@ -61,10 +76,10 @@ class MainActivity : ComponentActivity() {
                             .semantics { testTagsAsResourceId = true }
                     ) {
                         composable(Routes.MAIN) {
-                            MainScreen(onNavigate = { route -> navController.navigate(route) })
+                            MainScreen(onNavigate = { route -> controller.navigate(route) })
                         }
                         composable(Routes.SERVER_CONFIG) {
-                            ServerConfigScreen(onBack = { navController.popBackStack() })
+                            ServerConfigScreen(onBack = { controller.popBackStack() })
                         }
                         composable(
                             route = Routes.FOLDER_EDIT,
@@ -78,19 +93,19 @@ class MainActivity : ComponentActivity() {
                             val folderId = it.arguments?.getLong("folderId") ?: -1L
                             FolderEditScreen(
                                 folderId = folderId,
-                                onBack = { navController.popBackStack() }
+                                onBack = { controller.popBackStack() }
                             )
                         }
                         composable(Routes.PROGRESS) {
                             ProgressScreen(
-                                onBack = { if (!navController.popBackStack()) finish() },
-                                onNavigate = { route -> navController.navigate(route) }
+                                onBack = { if (!controller.popBackStack()) finish() },
+                                onNavigate = { route -> controller.navigate(route) }
                             )
                         }
                         composable(Routes.HISTORY) {
                             HistoryScreen(
-                                onBack = { navController.popBackStack() },
-                                onNavigate = { route -> navController.navigate(route) }
+                                onBack = { controller.popBackStack() },
+                                onNavigate = { route -> controller.navigate(route) }
                             )
                         }
                         composable(
@@ -105,11 +120,11 @@ class MainActivity : ComponentActivity() {
                             val recordId = it.arguments?.getLong("recordId") ?: 0L
                             HistoryDetailScreen(
                                 recordId = recordId,
-                                onBack = { navController.popBackStack() }
+                                onBack = { controller.popBackStack() }
                             )
                         }
                         composable(Routes.AUTO_BACKUP) {
-                            AutoBackupScreen(onBack = { navController.popBackStack() })
+                            AutoBackupScreen(onBack = { controller.popBackStack() })
                         }
                     }
                 }

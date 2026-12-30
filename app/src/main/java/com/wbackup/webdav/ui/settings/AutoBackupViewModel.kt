@@ -35,7 +35,12 @@ class AutoBackupViewModel(container: AppContainer) : ViewModel() {
     val uploadConcurrency: StateFlow<Int> = _uploadConcurrency.asStateFlow()
 
     init {
-        viewModelScope.launch { _uploadConcurrency.value = repo.currentUploadConcurrency() }
+        viewModelScope.launch {
+            // 只在创建时灌入一次已保存设置；不能跟着 settings Flow 反复 loadFrom，
+            // 否则后台备份完成调用 markAutoRun 等任意 DataStore 写入都会重置用户未保存的编辑。
+            loadFrom(repo.currentAutoBackupSettings())
+            _uploadConcurrency.value = repo.currentUploadConcurrency()
+        }
     }
 
     fun loadFrom(s: AutoBackupSettings) {

@@ -45,7 +45,6 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -224,7 +223,9 @@ private fun OverallCard(state: BackupSessionState) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    "速度 ${Formatter.speed(state.speedBytesPerSec)}",
+                    // 与下方「文件传输总览」的「总速度」同源（引擎按节拍聚合计算的实时总速度），
+                    // 避免同一屏出现两个口径不同、数值打架的「速度」
+                    "速度 ${Formatter.speed(state.totalSpeedBytesPerSec)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -266,18 +267,26 @@ private fun OverallCard(state: BackupSessionState) {
 private fun FileLedgerCard(state: BackupSessionState) {
     val ledger = state.fileLedger
     if (ledger.isEmpty()) return
-    // 「上传中」行需要实时进度，从按节拍刷新的小体量 activeTransfers 里按 key 取叠加值
-    val activeMap = state.activeTransfers.associateBy { it.key }
+    // 「上传中」行需要实时进度，从按节拍刷新的小体量 activeTransfers 里按 key 取叠加值。
+    // remember 起来，避免每次重组都为整份台账重建一次 Map。
+    val activeMap = remember(state.activeTransfers) { state.activeTransfers.associateBy { it.key } }
     val pageSize = 30
     var page by remember { mutableStateOf(0) }
     val totalPages = ((ledger.size + pageSize - 1) / pageSize).coerceAtLeast(1)
     // 台账条目数变化导致页数减少时，回退页码避免越界
     LaunchedEffect(totalPages) { if (page > totalPages - 1) page = (totalPages - 1).coerceAtLeast(0) }
-    val pageItems = ledger.drop(page * pageSize).take(pageSize)
-
-    val counts by remember(ledger) {
-        derivedStateOf { ledger.groupingBy { it.status }.eachCount() }
+    // 只取当前页：用 subList（O(1) 视图）而不是 drop(...).take(...)——
+    // 后者每次重组都会把「剩余的全部条目」复制一遍，几万文件时每次重组就产生几百 KB 垃圾，
+    // 是进度页持续掉帧、甚至 GC 卡死/闪退的直接原因。
+    val pageItems = remember(ledger, page) {
+        val from = (page * pageSize).coerceAtMost(ledger.size)
+        val to = (from + pageSize).coerceAtMost(ledger.size)
+        ledger.subList(from, to).toList()
     }
+
+    // 各状态计数由引擎在重建台账时算好（见 BackupSessionState.ledgerCounts），
+    // 界面不再对整份台账做 O(n) 分组统计
+    val counts = state.ledgerCounts
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp)) {
@@ -287,7 +296,11 @@ private fun FileLedgerCard(state: BackupSessionState) {
                     modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary
                 )
                 Spacer(Modifier.width(8.dp))
-                Text("文件传输总览（${ledger.size}）", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    if (state.ledgerTruncated) "文件传输总览（已列出 ${ledger.size} / 共 ${state.totalFiles}）"
+                    else "文件传输总览（${ledger.size}）",
+                    style = MaterialTheme.typography.titleSmall
+                )
                 Spacer(Modifier.weight(1f))
                 Text(
                     "总速度 ${Formatter.speed(state.totalSpeedBytesPerSec)}",
@@ -308,6 +321,14 @@ private fun FileLedgerCard(state: BackupSessionState) {
                     "已上传",
                     (counts[FileTransferStatus.UPLOADED] ?: 0) + (counts[FileTransferStatus.SKIPPED] ?: 0),
                     MaterialTheme.colorScheme.primary
+                )
+            }
+            if (state.ledgerTruncated) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "文件数过多，这里只列出前 ${ledger.size} 个；其余文件照常上传，顶部进度与统计不受影响",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             Spacer(Modifier.height(10.dp))
@@ -520,8 +541,15 @@ private fun SummaryCard(state: BackupSessionState, onViewDetail: () -> Unit) {
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                "传输 ${Formatter.bytes(summary.uploadedBytes)} · 耗时 ${Formatter.duration(summary.durationMs)}" +
-                    (state.activeChannel?.let { " · 通道 ${it.label}" } ?: ""),
+                buildString {
+                    append("传输 ${Formatter.bytes(summary.uploadedBytes)}")
+                    // 明确标注为「平均」：这是整场会话的均值（= 已传字节 ÷ 会话耗时），
+                    // 与进度页顶部那个实时速度是两个概念，分开写清楚就不会互相打架
+                    val average = state.speedBytesPerSec
+                    if (average > 0L) append(" · 平均 ${Formatter.speed(average)}")
+                    append(" · 耗时 ${Formatter.duration(summary.durationMs)}")
+                    state.activeChannel?.let { append(" · 通道 ${it.label}") }
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onPrimaryContainer
             )
@@ -585,9 +613,17 @@ private fun LogCard(logs: List<LogEntry>) {
     var expanded by remember { mutableStateOf(true) }
     val listState = rememberLazyListState()
 
-    // 新日志到达时自动滚动到底部
-    LaunchedEffect(logs.size) {
-        if (logs.isNotEmpty()) listState.animateScrollToItem(logs.lastIndex)
+    // 新日志到达时滚到底部。这里刻意用瞬时 scrollToItem 而不是 animateScrollToItem：
+    // 备份时日志每 100ms 就会成批到达，动画会被不停打断重来，反而造成持续掉帧；
+    // 同时只在「本来就在底部附近」时跟随，避免用户向上翻看历史时被强行拉回。
+    // 以最新日志 id（单调递增）而非列表 size 为触发键：日志达到 MAX_LOGS 上限后
+    // size 恒定为 400，若监听 size 就不会再滚动，新日志会被挡在可视区之外。
+    LaunchedEffect(logs.lastOrNull()?.id) {
+        if (logs.isEmpty() || !expanded) return@LaunchedEffect
+        val visible = listState.layoutInfo.visibleItemsInfo
+        val atBottom = visible.isEmpty() ||
+            listState.layoutInfo.totalItemsCount - (visible.last().index + 1) <= 3
+        if (atBottom) listState.scrollToItem(logs.lastIndex)
     }
 
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -633,6 +669,9 @@ private fun LogCard(logs: List<LogEntry>) {
 
 @Composable
 private fun LogLine(entry: LogEntry) {
+    // 时间戳一经生成就不再变化，缓存格式化结果，避免每次重组都走一遍
+    // SimpleDateFormat（内部还要加锁）——日志几百行、界面每秒重组十几次时这笔开销不小。
+    val clock = remember(entry.id, entry.time) { Formatter.clock(entry.time) }
     val color: Color = when (entry.level) {
         LogLevel.SUCCESS -> MaterialTheme.colorScheme.primary
         LogLevel.FAILED -> MaterialTheme.colorScheme.error
@@ -647,7 +686,7 @@ private fun LogLine(entry: LogEntry) {
     }
     Row(modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
         Text(
-            Formatter.clock(entry.time),
+            clock,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

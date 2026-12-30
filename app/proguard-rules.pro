@@ -32,3 +32,9 @@
 # Keep readable stack traces for crash reports
 -keepattributes SourceFile,LineNumberTable,Signature,*Annotation*
 -renamesourcefileattribute SourceFile
+
+# Bugly：其 AAR 未自带 proguard.txt（实测为空），必须自己保留 SDK 全部类，
+# 否则 R8 精简后会拿不到类名/回调，上报静默失效（表现为「后台一直没有崩溃数据」）。
+-dontwarn com.tencent.bugly.**
+-keep public class com.tencent.bugly.** { *; }
+-keep class com.tencent.bugly.crashreport.CrashReport$UserStrategy { *; }

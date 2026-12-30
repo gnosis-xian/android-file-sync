@@ -4,7 +4,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
-import kotlin.math.abs
 
 /**
  * 统一的展示格式化工具。集中在一处，避免各页面各写一套导致口径不一致。
@@ -82,7 +81,7 @@ object Formatter {
     fun relative(millis: Long?): String {
         if (millis == null || millis <= 0) return "从未备份"
         val diff = System.currentTimeMillis() - millis
-        if (abs(diff) < 60_000) return "刚刚"
+        if (diff < 60_000) return "刚刚" // 含设备时钟回拨造成的「未来时间」，不能显示成负数分钟前
         val minutes = diff / 60_000
         if (minutes < 60) return "${minutes} 分钟前"
         val hours = minutes / 60

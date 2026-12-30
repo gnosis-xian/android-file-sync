@@ -7,8 +7,11 @@ import com.wbackup.webdav.backup.BackupSessionState
 import com.wbackup.webdav.data.local.entity.BackupFolderEntity
 import com.wbackup.webdav.data.prefs.ServerConfig
 import com.wbackup.webdav.service.BackupForegroundService
+import com.wbackup.webdav.util.CrashLog
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -24,6 +27,23 @@ class MainViewModel(container: AppContainer) : ViewModel() {
     val folders: Flow<List<BackupFolderEntity>> = folderRepo.observeFolders()
     val engineState: StateFlow<BackupSessionState> = engine.state
     val serverConfig: Flow<ServerConfig> = container.settingsRepository.serverConfig
+
+    /** 最新一份崩溃日志；为 null 表示没有崩溃记录（主界面据此决定是否显示入口） */
+    private val _crashLog = MutableStateFlow<String?>(null)
+    val crashLog: StateFlow<String?> = _crashLog.asStateFlow()
+
+    init {
+        refreshCrashLog()
+    }
+
+    fun refreshCrashLog() {
+        _crashLog.value = CrashLog.latest(appContext)
+    }
+
+    fun clearCrashLog() {
+        CrashLog.clear(appContext)
+        _crashLog.value = null
+    }
 
     fun toggleSelected(id: Long, selected: Boolean) = viewModelScope.launch {
         folderRepo.setSelected(id, selected)

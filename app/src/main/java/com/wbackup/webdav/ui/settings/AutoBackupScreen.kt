@@ -27,7 +27,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -37,7 +36,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.wbackup.webdav.data.prefs.AutoBackupSettings
 import com.wbackup.webdav.domain.model.BackupInterval
 import com.wbackup.webdav.ui.LocalViewModelFactory
 import com.wbackup.webdav.ui.components.SectionTitle
@@ -50,7 +48,6 @@ fun AutoBackupScreen(
     onBack: () -> Unit,
     viewModel: AutoBackupViewModel = viewModel(factory = LocalViewModelFactory.current)
 ) {
-    val settings by viewModel.settings.collectAsStateWithLifecycle(initialValue = AutoBackupSettings())
     val enabled by viewModel.enabled.collectAsStateWithLifecycle()
     val interval by viewModel.interval.collectAsStateWithLifecycle()
     val wifiOnly by viewModel.wifiOnly.collectAsStateWithLifecycle()
@@ -60,11 +57,6 @@ fun AutoBackupScreen(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
-
-    // 把已保存设置灌入表单（仅当字段仍处于默认值时，避免覆盖用户正在编辑的内容）
-    LaunchedEffect(settings) {
-        viewModel.loadFrom(settings)
-    }
 
     Scaffold(
         topBar = {

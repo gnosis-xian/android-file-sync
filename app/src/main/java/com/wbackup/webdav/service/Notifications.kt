@@ -66,6 +66,21 @@ object Notifications {
         )
     }
 
+    /**
+     * 进度通知上的「取消备份」按钮。
+     * 没有它的话 [BackupForegroundService.ACTION_CANCEL] 分支永远不会被触发，
+     * 用户在通知栏无法取消备份（只能回到 App 里操作）。
+     */
+    private fun cancelIntent(context: Context): PendingIntent {
+        val intent = Intent(context, BackupForegroundService::class.java).apply {
+            action = BackupForegroundService.ACTION_CANCEL
+        }
+        return PendingIntent.getService(
+            context, 1, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     /** 构建 / 更新进度通知 */
     fun buildProgressNotification(context: Context, state: BackupSessionState): Notification {
         val title = when {
@@ -98,6 +113,13 @@ object Notifications {
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(contentIntent(context))
+            .addAction(
+                NotificationCompat.Action.Builder(
+                    0,
+                    "取消备份",
+                    cancelIntent(context)
+                ).build()
+            )
             .build()
     }
 

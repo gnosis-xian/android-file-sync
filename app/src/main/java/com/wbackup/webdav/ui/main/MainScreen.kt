@@ -10,16 +10,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Delete
@@ -46,6 +50,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -70,15 +77,31 @@ fun MainScreen(
     val folders by viewModel.folders.collectAsStateWithLifecycle(initialValue = emptyList())
     val serverConfig by viewModel.serverConfig.collectAsStateWithLifecycle(initialValue = ServerConfig())
     val engineState by viewModel.engineState.collectAsStateWithLifecycle(initialValue = viewModel.engineState.value)
+    val crashLog by viewModel.crashLog.collectAsStateWithLifecycle()
     val running = engineState.isActive
 
     val selectedCount = folders.count { it.selected }
+    var showCrashLog by remember { mutableStateOf(false) }
+
+    // 有崩溃记录时才出现的入口：点开即可查看/复制完整堆栈（详见 CrashLog）
+    if (showCrashLog && crashLog != null) {
+        CrashLogDialog(
+            content = crashLog!!,
+            onDismiss = { showCrashLog = false },
+            onClear = { viewModel.clearCrashLog(); showCrashLog = false }
+        )
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("WebDAV 备份") },
                 actions = {
+                    if (crashLog != null) {
+                        IconButton(onClick = { showCrashLog = true }) {
+                            Icon(Icons.Outlined.BugReport, contentDescription = "崩溃日志")
+                        }
+                    }
                     IconButton(onClick = { onNavigate(Routes.HISTORY) }) {
                         Icon(Icons.Outlined.History, contentDescription = "历史记录")
                     }
@@ -346,6 +369,45 @@ private fun DeleteConfirmDialog(
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
         title = { Text("删除文件夹") },
         text = { Text("确定要删除「$name」吗？已备份到服务器的文件不受影响。") }
+    )
+}
+
+/**
+ * 崩溃日志查看弹窗：显示最近一次未捕获异常的完整堆栈，可一键复制反馈给开发。
+ * 点击弹窗外部即关闭。
+ */
+@Composable
+private fun CrashLogDialog(
+    content: String,
+    onDismiss: () -> Unit,
+    onClear: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("最近一次崩溃日志") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    content,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                clipboard.setText(AnnotatedString(content))
+                onDismiss()
+            }) { Text("复制并关闭") }
+        },
+        dismissButton = {
+            TextButton(onClick = onClear) { Text("清空日志") }
+        }
     )
 }
 

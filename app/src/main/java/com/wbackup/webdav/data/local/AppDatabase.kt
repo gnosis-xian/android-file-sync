@@ -41,7 +41,8 @@ abstract class AppDatabase : RoomDatabase() {
 
         private fun build(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, DB_NAME)
-                // 外键级联删除需要显式开启
+                // Room 在 Android 上已默认执行 PRAGMA foreign_keys=ON，
+                // 子表声明的 ON DELETE CASCADE 会随主记录删除自动生效；这里启用 WAL 提升读写并发。
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .fallbackToDestructiveMigration()
                 .build()

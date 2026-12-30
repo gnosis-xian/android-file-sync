@@ -30,7 +30,7 @@ A lightweight Android app that **one-way** backs up multiple local custom folder
 export JAVA_HOME="/c/works/jdks/openlogic-openjdk-17.0.5+8-windows-x64"
 export ANDROID_HOME="/c/works/android-sdk"
 
-# Debug (applicationId gets a .debug suffix so it can coexist with the release build)
+# Debug (same applicationId as release, installs as an in-place upgrade — see "Signing")
 /c/works/gradle-8.11.1/bin/gradle assembleDebug
 
 # Release (R8 obfuscation + resource shrinking + auto signing)
@@ -41,7 +41,7 @@ Artifacts:
 - `app/build/outputs/apk/debug/app-debug.apk`
 - `app/build/outputs/apk/release/app-release.apk`
 
-### Signing
+### Signing and in-place upgrades
 Signing config is read from the root `keystore.properties` (already in `.gitignore`):
 
 ```properties
@@ -52,6 +52,17 @@ keyPassword=******
 ```
 
 If the file is missing, the release build automatically degrades to an unsigned build without interrupting the build.
+
+**Three hard requirements for an in-place upgrade** (miss any of them and Android either refuses to install or treats it as a second app):
+
+| Requirement | Notes |
+|---|---|
+| Same applicationId | debug and release now both use `com.wbackup.webdav` (the `.debug` suffix is gone) |
+| Same signing key | An update must be signed with the **same key** as the installed app; so whenever `keystore.properties` exists, the debug build is signed with that release key too — install it directly over the old app and all settings/backup records are kept |
+| versionCode must not decrease | Bump `versionCode` on every delivery, otherwise `INSTALL_FAILED_VERSION_DOWNGRADE` |
+
+> ⚠️ Signing with a different key (or losing the keystore) makes in-place upgrades impossible —
+> the only option is to uninstall first, which wipes that app's data. Back up `keystore/` and `keystore.properties`.
 
 ---
 
@@ -90,6 +101,8 @@ app/src/main/java/com/wbackup/webdav/
 ├── backup/
 │   ├── LocalScanner.kt          SAF DocumentsContract recursive scan
 │   ├── BackupEngine.kt          Global singleton + Mutex, single StateFlow source of truth
+│   ├── SpeedMeter.kt            Total upload speed (aggregated bytes / real tick duration, unit-tested)
+│   ├── IncrementalRule.kt       Skip rules (size + mtime, unit-tested)
 │   └── BackupState.kt           Session state / folder progress / logs / summary / file ledger
 │
 ├── service/
@@ -158,6 +171,14 @@ Select folders → start foreground service → BackupEngine.run()
 - **Dual-channel auto switch**: server config supports both a "LAN address" and a "WAN address"; backup prefers LAN and automatically falls back to WAN when unreachable, with the active channel shown in progress and logs.
 - **Configurable concurrency**: setting "simultaneous uploads" (1–8, default 3). Real concurrency is enforced by a `Semaphore` (OkHttp `limitedParallelism` is ineffective for suspending calls, so a semaphore is required); the number of "uploading" files never exceeds the setting.
 - **File-transfer ledger (paged)**: the progress page adds a full ledger sorted by `uploading > pending > failed > uploaded > skipped`, scroll-paginated at 30 per page, with per-status counts and live total speed.
+- **Scaling to huge file counts** (fixes "everything gets laggy once there are many files"):
+  - **Batched uploads**: a directory no longer spawns one coroutine per file (tens of thousands of suspended coroutines all queueing on the semaphore); it now runs in batches of `concurrency × 4` (min 8), keeping only a handful of coroutines alive while still saturating the concurrency;
+  - **Zero re-allocation for the ledger**: each entry caches its published snapshot behind a revision counter, sort keys are precomputed, and the rebuild cadence adapts to size (>20k entries → every 2s);
+  - **No per-file state emission**: current file name, file counters, logs and byte deltas are all accumulated and merged once per 10Hz tick, so emissions drop from O(files) to O(ticks);
+  - **Ledger capped at 20k entries**: beyond that only the first 20k are listed (uploads and statistics are unaffected; the UI says so), and each folder's local file list is released as soon as it finishes, lowering peak memory;
+  - **Progress page**: paging uses `subList` (O(1)) instead of `drop/take`, and log auto-scroll is instant and only follows when already at the bottom.
+- **Diagnosable crashes**: Bugly is wired in (Java / ANR / native; AppID is `BackupApp.BUGLY_APP_ID`), followed by a **built-in crash log** fallback — uncaught exceptions are written to app-private storage and a "crash log" entry appears on the main screen where the full stack trace (including the Caused-by chain) can be viewed and copied, with no dependency on network or console setup.
+- **Single source of truth for speed & progress**: total speed is computed in one place only — the engine aggregates the bytes of each tick divided by the real tick duration (`SpeedMeter`), so concurrent uploads report the sum of all files and idle periods decay to zero. Overall progress counts *processed* bytes, including skipped and failed files, so the bar, the file counter and the ETA all reach 100% consistently.
 - **Skip-on-failure continues**: a single file / single folder upload failure is recorded in the failure list and the rest continues — the whole backup is not aborted; the final report is "partial success" rather than overall failure.
 - **Long-backup stability**: ledger rebuild is throttled (≤2 times/sec) and no state is emitted when idle, avoiding memory/CPU spikes and jank during very large backups; concurrent uploads are strictly limited by the semaphore.
 

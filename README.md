@@ -30,7 +30,7 @@
 export JAVA_HOME="/c/works/jdks/openlogic-openjdk-17.0.5+8-windows-x64"
 export ANDROID_HOME="/c/works/android-sdk"
 
-# Debug（applicationId 带 .debug 后缀，可与正式版共存）
+# Debug（与正式包同 applicationId，可直接覆盖升级，详见下方「签名」）
 /c/works/gradle-8.11.1/bin/gradle assembleDebug
 
 # Release（R8 混淆 + 资源压缩 + 自动签名）
@@ -41,7 +41,7 @@ export ANDROID_HOME="/c/works/android-sdk"
 - `app/build/outputs/apk/debug/app-debug.apk`
 - `app/build/outputs/apk/release/app-release.apk`
 
-### 签名
+### 签名与覆盖升级
 签名配置从根目录 `keystore.properties` 读取（已加入 `.gitignore`）：
 
 ```properties
@@ -52,6 +52,17 @@ keyPassword=******
 ```
 
 文件不存在时 release 构建会自动降级为未签名，不会中断。
+
+**覆盖升级的三条硬性要求**（缺一不可，否则系统会拒绝安装或装成第二个应用）：
+
+| 要求 | 说明 |
+|---|---|
+| applicationId 相同 | debug 与 release 现已统一为 `com.wbackup.webdav`（不再有 `.debug` 后缀） |
+| 签名密钥相同 | 升级包必须与已安装应用用**同一把密钥**签名；因此只要根目录放了 `keystore.properties`，debug 构建也会自动用这把正式密钥签名，直接覆盖安装即可保留原有配置与备份记录 |
+| versionCode 不降级 | 每次交付都要把 `versionCode` 调大，否则报 `INSTALL_FAILED_VERSION_DOWNGRADE` |
+
+> ⚠️ 换个密钥签名（或丢失 keystore）就无法覆盖升级已安装的应用，只能先卸载再安装，
+> 该应用的数据会一并丢失。`keystore/` 与 `keystore.properties` 请务必备份。
 
 ---
 
@@ -90,6 +101,8 @@ app/src/main/java/com/wbackup/webdav/
 ├── backup/
 │   ├── LocalScanner.kt          SAF DocumentsContract 递归扫描
 │   ├── BackupEngine.kt          全局单例 + Mutex，唯一 StateFlow 数据源
+│   ├── SpeedMeter.kt            总上传速度计量（按拍聚合字节 / 真实耗时，可单测）
+│   ├── IncrementalRule.kt       增量判定规则（大小 + 修改时间，可单测）
 │   └── BackupState.kt           会话状态 / 文件夹进度 / 日志 / 汇总 / 文件传输台账
 │
 ├── service/
@@ -101,7 +114,8 @@ app/src/main/java/com/wbackup/webdav/
 │   └── BackupScheduler.kt       PeriodicWorkRequest 约束（Wi-Fi / 充电 / 电量）
 │
 ├── ui/                          7 个页面 + ViewModel + 通用组件 + 主题
-└── util/Formatter.kt            字节 / 速度 / 时长 / ETA / 百分比格式化
+├── util/Formatter.kt            字节 / 速度 / 时长 / ETA / 百分比格式化
+└── util/CrashLog.kt             内置崩溃日志兜底（写私有目录 + 主界面查看/复制）
 ```
 
 ---
@@ -158,8 +172,16 @@ app/src/main/java/com/wbackup/webdav/
 - **双通道自动切换**：服务器配置支持「内网地址」与「外网地址」双填写；备份时优先内网，不可达时自动回退外网，进度与日志标注当前通道。
 - **并发上传数可配置**：设置项「同时上传文件数」（1–8，默认 3）。由 `Semaphore` 兜底真实并发（OkHttp `limitedParallelism` 对挂起调用无效，因此需信号量约束），「正在上传」数量不会超过设定值。
 - **文件传输总览（分页）**：进度页新增全量台账，按 `上传中 > 待上传 > 失败 > 已上传 > 已跳过` 排序，滚动分页每页 30 条，并展示各状态计数与实时总速度。
+- **速度与进度口径统一**：总速度只有一处来源——引擎按固定节拍用「本拍聚合字节 ÷ 本拍真实耗时」计算（`SpeedMeter`），并发时即各文件速率之和，空闲时衰减到 0；整体进度按「已处理字节」统计，跳过与失败的文件同样计入，保证进度条、文件计数与剩余时间三者一致地走到 100%。
 - **失败跳过继续**：单文件 / 单文件夹上传失败仅计入失败列表并继续其余部分，不中断整场备份；会话最终报告为「部分成功」而非整体失败。
 - **长备份稳定性**：台账重建限流（≤2 次/秒）且空闲时不发射状态，避免海量文件长时间备份时的内存/CPU 暴涨与卡顿；并发上传由信号量严格限制。
+- **海量文件性能**（针对「文件一多就卡」的系统性修整）：
+  - **按批上传**：每个目录不再为每个文件都起一个协程（几万文件 = 几万挂起协程 + 信号量排队），改为每批 `并发数×4`（下限 8）个，跑满并发的同时只保留少量协程；
+  - **台账零重复分配**：每条文件的对外快照带版本号缓存，未变化的条目在重建时复用同一对象；排序键预计算；台账重建间隔随文件数自适应（>2 万时降到 2 秒一次）；
+  - **每文件零状态发射**：当前文件名、文件计数、日志、字节增量全部攒到 10Hz 的节拍里统一合入，状态发射次数从 O(文件数) 降到 O(节拍数)；
+  - **台账上限 2 万条**：超出只列前 2 万个（上传与统计不受影响，界面会提示已截断），上传阶段还会即时释放已处理完文件夹的本地清单，压低内存峰值；
+  - **进度页**：分页取用改为 `subList`（O(1)）而非 `drop/take`，日志自动滚动改为瞬时滚动并只在贴底时跟随。
+- **崩溃可诊断**：接入 Bugly（Java / ANR / native 三类崩溃；AppID 见 `BackupApp.BUGLY_APP_ID`），并在其之后串联一个**内置崩溃日志**兜底——未捕获异常会写入应用私有目录，主界面出现「崩溃日志」入口，可直接查看并复制完整堆栈（含 Caused by 链），不依赖网络与控制台配置。
 
 ---
 

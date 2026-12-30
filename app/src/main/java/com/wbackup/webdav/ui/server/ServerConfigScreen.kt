@@ -31,7 +31,6 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,7 +55,6 @@ fun ServerConfigScreen(
     onNavigate: (String) -> Unit = {},
     viewModel: ServerConfigViewModel = viewModel(factory = LocalViewModelFactory.current)
 ) {
-    val config by viewModel.config.collectAsStateWithLifecycle(initialValue = com.wbackup.webdav.data.prefs.ServerConfig())
     val internalUrl by viewModel.internalUrl.collectAsStateWithLifecycle()
     val externalUrl by viewModel.externalUrl.collectAsStateWithLifecycle()
     val username by viewModel.username.collectAsStateWithLifecycle()
@@ -64,13 +62,6 @@ fun ServerConfigScreen(
     val allowSelfSigned by viewModel.allowSelfSigned.collectAsStateWithLifecycle()
     val testing by viewModel.testing.collectAsStateWithLifecycle()
     val testResult by viewModel.testResult.collectAsStateWithLifecycle()
-
-    // 把已保存配置灌入表单（仅在配置变化且表单仍为空时）
-    LaunchedEffect(config) {
-        if (internalUrl.isEmpty() && externalUrl.isEmpty() && username.isEmpty() && password.isEmpty() && !allowSelfSigned) {
-            viewModel.loadFrom(config)
-        }
-    }
 
     var showPwd by remember { mutableStateOf(false) }
 
@@ -194,10 +185,8 @@ fun ServerConfigScreen(
             ) {
                 Button(onClick = onBack) { Text("取消") }
                 Spacer(Modifier.width(12.dp))
-                Button(onClick = {
-                    viewModel.save()
-                    onBack()
-                }) { Text("保存") }
+                // 等保存真正落库后再返回，避免页面出栈取消保存协程
+                Button(onClick = { viewModel.save(onBack) }) { Text("保存") }
             }
         }
     }

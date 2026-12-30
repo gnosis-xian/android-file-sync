@@ -102,7 +102,8 @@ fun HistoryDetailScreen(
         AlertDialog(
             onDismissRequest = { showDelete = false },
             confirmButton = {
-                TextButton(onClick = { showDelete = false; viewModel.delete(); onBack() }) { Text("删除") }
+                // 等删除落库完成再返回，避免页面出栈取消协程导致删除丢失
+                TextButton(onClick = { showDelete = false; viewModel.delete { onBack() } }) { Text("删除") }
             },
             dismissButton = { TextButton(onClick = { showDelete = false }) { Text("取消") } },
             title = { Text("删除记录") },

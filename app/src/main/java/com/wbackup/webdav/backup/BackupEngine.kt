@@ -31,6 +31,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -46,6 +47,8 @@ import kotlinx.coroutines.withContext
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
@@ -90,14 +93,57 @@ class BackupEngine(
     private var uploadSemaphore = Semaphore(WebDavClient.UPLOAD_CONCURRENCY)
 
     /**
+     * 上传批次大小：每个目录按批「起协程 → 等完成 → 下一批」推进，而不是把目录里所有文件
+     * 一次性变成几万个挂起协程。取并发数的若干倍，保证并发槽位不空转。
+     * 每次备份开始时按最新并发设置重算。
+     */
+    private var uploadBatchSize: Int =
+        WebDavClient.UPLOAD_CONCURRENCY * UPLOAD_BATCH_MULTIPLIER
+
+    /**
      * 全量文件传输台账：key = 文件夹 id + 相对路径，覆盖本会话所有待备份文件
      * （待上传/上传中/已上传/失败/跳过）。[onUploadChunk] 只在其拥有者协程内改字节数，
      * [syncFileLedger] 在状态变更时按分组排序重建并写入状态流。
+     *
+     * 文件数超过 [MAX_LEDGER_ENTRIES] 时只跟踪前 N 个（超出部分照常传输、照常计数），
+     * 避免「待同步文件几万个」时台账本身把内存吃满导致卡顿甚至 OOM 闪退。
      */
     private val fileTransfers = ConcurrentHashMap<String, FileTransferState>()
 
-    /** 总上传速度的指数滑动均值（字节/秒），分块回调时更新；显示时按固定节拍刷新 */
-    private val totalSpeedEma = AtomicLong(0L)
+    /** 台账是否被截断（文件数超过 [MAX_LEDGER_ENTRIES]），用于界面提示 */
+    @Volatile
+    private var ledgerTruncated = false
+
+    /**
+     * 当前处于「上传中」的键集合：上限就是「同时上传文件数」（≤8）。
+     * 用它构造 activeTransfers，使 10Hz 的刷新只需 O(在传文件数)，
+     * 而不是每次遍历整个台账（几万文件时这是持续掉帧的主要来源之一）。
+     */
+    private val uploadingKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * 待合入状态流的「文件级」增量：处理计数、各文件夹计数、当前文件名、日志。
+     *
+     * 海量小文件时「每处理完一个文件就发射一次状态」本身就是灾难（几万个文件 = 几万次发射 +
+     * 每次拷贝整个 folders/logs 列表），因此这里全部先攒起来，由 [transferFlusher] 按节拍合并。
+     */
+    private val pendingProcessedFiles = AtomicInteger(0)
+    private val pendingFolderProcessed = ConcurrentHashMap<Long, AtomicInteger>()
+    private val pendingFolderSkipped = ConcurrentHashMap<Long, AtomicInteger>()
+    private val pendingLogs = ConcurrentLinkedQueue<LogEntry>()
+
+    /** 待合入的「当前处理文件」展示值（仅用于进度页文案），避免每文件一次状态发射 */
+    @Volatile
+    private var pendingCurrentFileName: String? = null
+
+    @Volatile
+    private var pendingCurrentFolderName: String? = null
+
+    /**
+     * 总上传速度计量器（字节/秒）。按固定节拍用「本拍聚合到的字节数 / 本拍真实耗时」计算并平滑，
+     * 因此并发上传时得到的是各文件速率之和，而不是某一个文件的瞬时速率；空闲时自动衰减到 0。
+     */
+    private val speedMeter = SpeedMeter()
 
     /**
      * 待刷入状态流的积压字节增量：分块回调里只做「原子累加」，不做 StateFlow 更新，
@@ -144,6 +190,10 @@ class BackupEngine(
             userCancelled = false
             execute(folderIds, trigger)
         } finally {
+            // 兜底：execute 在自身 try/finally 之前（如读取文件夹、构造客户端）抛异常时，
+            // 这里也要确保节拍刷新协程与会话引用被清理，避免泄漏到后台持续运行。
+            transferFlusher?.cancel()
+            transferFlusher = null
             sessionJob = null
             runLock.unlock()
         }
@@ -174,7 +224,15 @@ class BackupEngine(
         logIdGen.set(0L)
         // 清理上一轮可能残留的文件台账，并按最新设置重建上传并发度
         fileTransfers.clear()
-        totalSpeedEma.set(0L)
+        uploadingKeys.clear()
+        pendingLogs.clear()
+        pendingProcessedFiles.set(0)
+        pendingFolderProcessed.clear()
+        pendingFolderSkipped.clear()
+        pendingCurrentFileName = null
+        pendingCurrentFolderName = null
+        ledgerTruncated = false
+        speedMeter.reset()
         pendingProcessedDelta.set(0L)
         pendingUploadedDelta.set(0L)
         lastChunkWallTime.set(0L)
@@ -183,19 +241,22 @@ class BackupEngine(
         uploadDispatcher = Dispatchers.IO.limitedParallelism(concurrency)
         // 用信号量兜底「同时上传」的真实并发度：limitedParallelism 对挂起调用无效（详见字段说明）
         uploadSemaphore = Semaphore(concurrency)
+        // 每个目录按批推进（见 [uploadBatchSize]），避免海量文件时堆积几万个挂起协程
+        uploadBatchSize = (concurrency * UPLOAD_BATCH_MULTIPLIER).coerceAtLeast(MIN_UPLOAD_BATCH)
         // 启动「正在上传」列表的定时刷新协程：把高频的分块回调合并成 ~10 次/秒发射，
         // 大幅降低整屏重组频率（性能优化，应对海量小文件/高并发场景）
         transferFlusher = CoroutineScope(coroutineContext).launch {
             try {
                 while (isActive) {
                     delay(TRANSFER_FLUSH_MS)
-                    flushTransferState()
-                    // 台账重建限流：仅在「确有变更且距上次重建 ≥ LEDGER_REBUILD_MS」时重建，
-                    // 把海量文件下的全量排序从 ~10 次/秒降到 ≤2 次/秒，避免内存/CPU 暴涨导致长备份闪退。
+                    flushTick()
+                    // 台账重建限流：仅在「确有变更且距上次重建 ≥ 当前档位间隔」时重建。
+                    // 间隔随文件数自适应（见 [ledgerRebuildIntervalMs]），把海量文件下的全量排序
+                    // 从 ~10 次/秒降到 ≤0.5 次/秒，避免内存/CPU 暴涨导致长备份卡顿甚至闪退。
                     // 若处于冷却期但仍有变更，保留 dirty 标记，等下一拍再重建（不会丢更新）。
                     if (ledgerDirty.get()) {
                         val now = System.currentTimeMillis()
-                        if (now - lastLedgerRebuild >= LEDGER_REBUILD_MS) {
+                        if (now - lastLedgerRebuild >= ledgerRebuildIntervalMs()) {
                             ledgerDirty.set(false)
                             rebuildLedger()
                             lastLedgerRebuild = now
@@ -270,8 +331,6 @@ class BackupEngine(
         val folderResults = mutableListOf<BackupFolderResultEntity>()
 
         try {
-            // ---- 2. 预扫描全部文件夹，得到总文件数 / 总字节数 ----
-
             // ---- 2. 预扫描全部文件夹，得到总文件数 / 总字节数 ----
             val scans = LinkedHashMap<Long, ScanResult>()
             for (folder in folders) {
@@ -392,6 +451,10 @@ class BackupEngine(
                         errorMessage = reason
                     )
                 }
+                // 该文件夹已处理完，立刻释放它的本地文件清单：上传阶段的内存峰值
+                // 只与「当前文件夹」有关，而不是「本次会话所有文件夹的文件」之和。
+                // （几万个文件的备份里，这一步能省下几十 MB，是 OOM 闪退的重要防线。）
+                scans.remove(folder.id)
             }
 
             return finalize(recordId, startTime, trigger, folders, folderResults, failures, null)
@@ -413,7 +476,14 @@ class BackupEngine(
         } finally {
             transferFlusher?.cancel()
             transferFlusher = null
-            // 收尾前强制重建一次台账，确保最终所有文件状态（已上传/已跳过/失败）都准确写入状态流
+            // 会话已收尾：清掉「当前文件」待合并值，否则最后一拍会把已经消失的文件名
+            // 又写回状态流（finalize 里刚把它置空）。
+            pendingCurrentFileName = null
+            pendingCurrentFolderName = null
+            // 收尾前强制刷一次：最后一拍（最多 100ms）里攒下的字节增量、计数与日志必须合入状态流，
+            // 否则整体进度会停在 99.x%、已传字节数也会少于真实值，用户看到的数字对不上账。
+            flushTick(force = true)
+            // 再强制重建一次台账，确保最终所有文件状态（已上传/已跳过/失败）都准确写入状态流
             rebuildLedger()
             client.close()
         }
@@ -468,35 +538,58 @@ class BackupEngine(
                 for (file in filesInDir) {
                     failed++
                     failures += FailureItem(folder.displayName, file.relativePath, file.size, reason)
+                    // 这一批文件也已经「处理完」（失败）：字节计入已处理，台账标记为失败。
+                    // 否则总览里它们会一直停在「待上传」，和「已处理 N/N 个文件」的计数自相矛盾。
+                    pendingProcessedDelta.addAndGet(file.size)
+                    fileTransfers["${folder.id}:${file.relativePath}"]?.let {
+                        it.status = FileTransferStatus.FAILED
+                        it.error = reason
+                        it.uploadedBytes = 0L
+                    }
                     advanceFile(folder.id)
                 }
+                syncFileLedger()
                 fatalFolderError = reason
                 continue@outer
             }
 
-            // 同一目录下的文件并发上传（性能优化）：用 uploadDispatcher 限制并发度，
-            // 进度统计已改为「增量(delta)原子累加」，因此多个协程不会互相覆盖。
-            // 用 coroutineScope 提供 async 所需的 CoroutineScope 作用域，并支持取消时整体退出。
-            coroutineScope {
-                val deferreds = filesInDir.map { file ->
-                    async(uploadDispatcher) {
-                        coroutineContext.ensureActive()
-                        processOneFile(client, folder, file, remoteIndex, remoteRoot)
+            // 同一目录下的文件并发上传：按「分批」推进，每批之间等待完成。
+            //
+            // 关键点：不要一次性为目录里的每个文件都起协程。像相册/微信目录动辄几万个文件，
+            // `filesInDir.map { async { ... } }` 会瞬间创建几万个协程，它们全部挂在信号量上排队，
+            // 每个协程 + Deferred + 信号量等待节点都要占内存，调度开销也随之爆炸——
+            // 这正是「待同步文件一多就非常卡、甚至闪退」的元凶。
+            // 改成每批 [uploadBatchSize] 个（并发数的若干倍），既跑满并发，又只保留少量协程。
+            var cursor = 0
+            while (cursor < filesInDir.size) {
+                coroutineContext.ensureActive()
+                val end = minOf(cursor + uploadBatchSize, filesInDir.size)
+                coroutineScope {
+                    val deferreds = ArrayList<Deferred<FileResult>>(end - cursor)
+                    for (i in cursor until end) {
+                        val file = filesInDir[i]
+                        deferreds += async(uploadDispatcher) {
+                            coroutineContext.ensureActive()
+                            processOneFile(client, folder, file, remoteIndex, remoteRoot)
+                        }
+                    }
+                    for (res in deferreds.awaitAll()) {
+                        when (res.outcome) {
+                            FileOutcome.SUCCESS -> {
+                                success++
+                                folderUploaded += res.bytes
+                            }
+
+                            FileOutcome.FAILED -> {
+                                failed++
+                                res.failure?.let { failures += it }
+                            }
+
+                            FileOutcome.SKIPPED -> skipped++
+                        }
                     }
                 }
-                for (res in deferreds.awaitAll()) {
-                when (res.outcome) {
-                    FileOutcome.SUCCESS -> {
-                        success++
-                        folderUploaded += res.bytes
-                    }
-                    FileOutcome.FAILED -> {
-                        failed++
-                        res.failure?.let { failures += it }
-                    }
-                    FileOutcome.SKIPPED -> skipped++
-                }
-            }
+                cursor = end
             }
         }
 
@@ -562,19 +655,26 @@ class BackupEngine(
         remoteIndex: Map<String, WebDavResource>,
         remoteRoot: String
     ): FileResult {
-        _state.update {
-            it.copy(currentFileName = file.relativePath, currentFolderName = folder.displayName)
-        }
-        updateFolder(folder.id) { it.copy(currentFile = file.relativePath) }
+        // 「当前正在处理的文件」只用于界面文案，攒到节拍里统一合入即可。
+        // 以前这里每处理一个文件就发射一次状态（外加一次 folders 列表重建），
+        // 几万个文件时光这一项就是几万次无用发射——是「文件多了特别卡」的主因之一。
+        pendingCurrentFileName = file.relativePath
+        pendingCurrentFolderName = folder.displayName
+
+        val transferKey = "${folder.id}:${file.relativePath}"
 
         // ---- 增量判断（需求「五、增量备份」）----
         val remote = remoteIndex[file.displayName]
         if (shouldSkip(file, remote)) {
             appendLog(LogLevel.SKIPPED, folder.displayName, file.relativePath, "远端已是最新")
-            fileTransfers["${folder.id}:${file.relativePath}"]?.let {
+            fileTransfers[transferKey]?.let {
                 it.status = FileTransferStatus.SKIPPED
                 it.uploadedBytes = file.size
             }
+            // 跳过的文件同样算「已处理」，它的字节数必须计入 processedBytes：
+            // 否则增量备份（绝大多数文件都会被跳过）下整体进度条与剩余时间永远走不到 100%，
+            // 出现「N/N 个文件已完成但进度条停在某个百分比」的错位。
+            pendingProcessedDelta.addAndGet(file.size)
             syncFileLedger()
             advanceFile(folder.id, skipped = true)
             return FileResult(FileOutcome.SKIPPED, 0L, null)
@@ -584,14 +684,17 @@ class BackupEngine(
         // 永远不超过设置值（同时上传文件数），真正落实并发控制。
         // 注意 upload() 是挂起调用、网络等待期间不占线程，所以信号量只在「真正在传」期间持有，
         // 未拿到许可的协程会在此挂起等待，不会空转也不会抢连接/输入流。
-        val transferKey = "${folder.id}:${file.relativePath}"
         return uploadSemaphore.withPermit {
             fileTransfers[transferKey]?.let {
                 it.status = FileTransferStatus.UPLOADING
                 it.uploadedBytes = 0L
                 it.speedBps = 0L
+                it.pendingBytes = 0L
                 it.lastTime = System.currentTimeMillis()
             }
+            // 登记到「上传中」集合：节拍刷新只遍历这个集合（≤ 同时上传文件数），
+            // 不再每次遍历整个台账，因此这一步是 O(1) 的
+            uploadingKeys.add(transferKey)
             syncFileLedger()
 
             val remoteFilePath = RemotePath.join(remoteRoot, file.relativePath)
@@ -629,8 +732,11 @@ class BackupEngine(
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                // 失败：把已经尝试写入的字节回退，避免污染总进度（并入待刷增量，下次节拍合入）
-                pendingProcessedDelta.addAndGet(-fileAdded)
+                // 失败处理分两个口径：
+                // - 「已上传」：这次传输没有成功，把尝试写入的字节全部回退，不能算作有效传输；
+                // - 「已处理」：这个文件已经处理完毕（失败也是一种处理结果），要对齐到 file.size，
+                //   否则有失败文件时进度条会永远停在 100% 以下，与「N/N 个文件」的计数自相矛盾。
+                pendingProcessedDelta.addAndGet(file.size - fileAdded)
                 pendingUploadedDelta.addAndGet(-fileAdded)
                 val reason = when (t) {
                     is WebDavException -> t.userMessage
@@ -651,61 +757,134 @@ class BackupEngine(
                     FileOutcome.FAILED, 0L,
                     FailureItem(folder.displayName, file.relativePath, file.size, reason)
                 )
+            } finally {
+                // 无论成功、失败还是被取消（取消时 CancellationException 会向上抛），
+                // 都要把它从「上传中」集合里摘掉，否则界面会一直显示有文件在上传，
+                // 也会让节拍刷新多做无用的快照开销。
+                uploadingKeys.remove(transferKey)
             }
         }
     }
 
     /**
-     * 上传分块回调：只做「原子累加」，不触发 StateFlow 更新（高频 → 由 [flushTransferState] 按节拍合并发射）。
+     * 上传分块回调：只做「原子累加」，不触发 StateFlow 更新（高频 → 由 [flushTick] 按节拍合并发射）。
      * 单个文件的 [FileTransferState] 仅由其自己的上传协程写入，因此 [entry.uploadedBytes] 无并发写；
      * 但多个文件的回调会并发调用本方法，各 key 之间只通过线程安全的原子量交互，互不干扰。
      */
     private fun onUploadChunk(key: String, delta: Long) {
         val entry = fileTransfers[key] ?: return
-        entry.uploadedBytes += delta
+        // 用条目级同步保护 read-modify-write：@Volatile 的 `+=` 不是原子操作，
+        // 并发分块回调（或重发）时可能丢字节；锁粒度是单个文件，不影响多文件并发吞吐。
+        entry.addChunk(delta)
         pendingProcessedDelta.addAndGet(delta)
         pendingUploadedDelta.addAndGet(delta)
-        val now = System.currentTimeMillis()
-        lastChunkWallTime.set(now)
-        val dt = (now - entry.lastTime) / 1000.0
-        if (dt > 0.05) {
-            val inst = (delta / dt).toLong()
-            entry.speedBps = (entry.speedBps * 0.6 + inst * 0.4).toLong()
-            totalSpeedEma.set((totalSpeedEma.get() * 0.7 + inst * 0.3).toLong())
-            entry.lastTime = now
-        }
+        lastChunkWallTime.set(System.currentTimeMillis())
     }
 
     /**
-     * 按固定节拍把积压的字节增量与实时列表一次性刷入状态流：无论分块回调多频繁，
-     * 状态发射频率被限制在 ~10 次/秒（[TRANSFER_FLUSH_MS]），避免海量小文件/高并发时整屏重组卡顿。
-     * 文件开始/完成（[syncActiveTransfers]）也会立即调用本方法，保证列表即时出现/移除。
+     * 按固定节拍（[TRANSFER_FLUSH_MS]）把本拍累积的所有「高频变化」一次性合入状态流：
+     * 字节增量、文件计数、当前文件名、日志、正在上传列表与总速度。
+     *
+     * 这是整个引擎唯一的周期性状态出口：无论有多少文件、多高的并发，界面看到的
+     * 发射频率上限就是 ~10 次/秒，且每次只做 O(在传文件数) 的工作，因此几万个待同步
+     * 文件也不会把 UI 拖卡。
+     *
+     * @param force 会话收尾时传 true：跳过「空闲短路」，保证最后一拍的增量一定合入。
      */
-    private fun flushTransferState() {
+    private fun flushTick(force: Boolean = false) {
         val pd = pendingProcessedDelta.getAndSet(0L)
         val ud = pendingUploadedDelta.getAndSet(0L)
         val now = System.currentTimeMillis()
-        // 超过阈值没有新分块到达，说明当前处于传输间隙，速度平滑衰减到 0，避免「空闲却显示旧速度」
-        val speedDecayed = now - lastChunkWallTime.get() > 250
-        if (speedDecayed) {
-            totalSpeedEma.set((totalSpeedEma.get() * 0.5).toLong())
-        }
-        val speed = totalSpeedEma.get()
-        // 仅取「上传中」的小体量列表做实时进度叠加；全量台账(fileLedger)由 syncFileLedger 在状态变更时重建
-        val list = fileTransfers.values.filter { it.status == FileTransferStatus.UPLOADING }.map { it.toProgress() }
-        // 空闲短路：没有任何进度增量、无速度衰减、无台账变更、且无（在传/残留的）在传项时，
-        // 不发射状态，避免空闲时段仍以 10Hz 触发整屏重组（长备份更省电、更流畅）。
-        if (pd == 0L && ud == 0L && !speedDecayed && !ledgerDirty.get() &&
-            list.isEmpty() && _state.value.activeTransfers.isEmpty()
+        // 总速度口径（全局唯一）：本拍聚合到的上传字节 / 本拍真实耗时，再指数平滑。
+        // 并发时是各文件之和；无新字节时衰减，长时间空闲直接归零，
+        // 避免「传输已停/界面空闲却仍显示旧速度」。
+        val lastChunk = lastChunkWallTime.get()
+        val idleMs = if (lastChunk <= 0L) Long.MAX_VALUE else now - lastChunk
+        val speed = if (ud > 0L) speedMeter.onSample(ud, now) else speedMeter.onIdle(idleMs, now)
+        // 只遍历「上传中」的键（≤ 同时上传文件数），与台账规模无关
+        val list = uploadingKeys.mapNotNull { key -> fileTransfers[key]?.progress() }
+        // 没有文件在传时不显示速度（否则会残留上一拍的值）
+        val displayedSpeed = if (list.isEmpty()) 0L else speed
+
+        // 本拍要合入的文件级增量
+        val processedDelta = pendingProcessedFiles.getAndSet(0)
+        val folderProcessed = drainCounters(pendingFolderProcessed)
+        val folderSkipped = drainCounters(pendingFolderSkipped)
+        val newLogs = drainLogs()
+        val currentFile = pendingCurrentFileName
+        val currentFolder = pendingCurrentFolderName
+
+        val st0 = _state.value
+        val countersChanged = processedDelta != 0 || folderProcessed.isNotEmpty()
+        val speedChanged = displayedSpeed != st0.totalSpeedBytesPerSec
+        val listChanged = list != st0.activeTransfers
+        val currentChanged = currentFile != st0.currentFileName || currentFolder != st0.currentFolderName
+        // 空闲短路：这一拍什么都没变就不发射状态，避免空闲时段也以 10Hz 触发整屏重组。
+        // force = true 用于会话收尾，保证最后一拍的增量一定合入（否则进度会停在 99.x%）。
+        if (!force && pd == 0L && ud == 0L && !countersChanged && !speedChanged &&
+            !listChanged && !currentChanged && newLogs.isEmpty() && !ledgerDirty.get()
         ) return
+
         _state.update { st ->
             st.copy(
                 processedBytes = st.processedBytes + pd,
                 uploadedBytes = st.uploadedBytes + ud,
+                processedFiles = st.processedFiles + processedDelta,
                 activeTransfers = list,
-                totalSpeedBytesPerSec = if (list.isEmpty()) 0L else speed
+                totalSpeedBytesPerSec = displayedSpeed,
+                currentFileName = currentFile,
+                currentFolderName = currentFolder,
+                folders = if (folderProcessed.isEmpty() && folderSkipped.isEmpty()) {
+                    st.folders
+                } else {
+                    st.folders.map { folder ->
+                        val processed = folderProcessed[folder.folderId] ?: 0
+                        val skipped = folderSkipped[folder.folderId] ?: 0
+                        if (processed == 0 && skipped == 0) folder
+                        else folder.copy(
+                            processedFiles = folder.processedFiles + processed,
+                            skippedCount = folder.skippedCount + skipped
+                        )
+                    }
+                },
+                logs = mergeLogs(st.logs, newLogs)
             )
         }
+    }
+
+    /**
+     * 取出并清零各文件夹的计数增量。
+     * 用 [AtomicInteger.getAndSet] 而不是 remove：若某协程刚好在此刻自增，
+     * 增量会留到下一拍，不会丢计数（map 里最多只有「文件夹个数」个条目）。
+     */
+    private fun drainCounters(source: ConcurrentHashMap<Long, AtomicInteger>): Map<Long, Int> {
+        if (source.isEmpty()) return emptyMap()
+        val out = HashMap<Long, Int>(source.size)
+        for ((folderId, counter) in source) {
+            val delta = counter.getAndSet(0)
+            if (delta != 0) out[folderId] = delta
+        }
+        return out
+    }
+
+    /** 取出本拍已产生的日志条目（保持产生顺序） */
+    private fun drainLogs(): List<LogEntry> {
+        if (pendingLogs.isEmpty()) return emptyList()
+        val out = ArrayList<LogEntry>(64)
+        var entry = pendingLogs.poll()
+        while (entry != null) {
+            out += entry
+            entry = pendingLogs.poll()
+        }
+        return out
+    }
+
+    /** 把新日志并入现有日志列表，并保持 [MAX_LOGS] 上限 */
+    private fun mergeLogs(existing: List<LogEntry>, incoming: List<LogEntry>): List<LogEntry> {
+        if (incoming.isEmpty()) return existing
+        val merged = existing + incoming
+        return if (merged.size <= MAX_LOGS) merged
+        else merged.subList(merged.size - MAX_LOGS, merged.size).toList()
     }
 
     /**
@@ -718,32 +897,87 @@ class BackupEngine(
     }
 
     /**
+     * 排序用的冻结快照行：在「入排序前」把实时可变的 [FileTransferState] 拷成不可变副本，
+     * 比较键 [statusOrder] / [sortName] 在排序期间恒定，避免并发改写触发 TimSort 契约异常。
+     */
+    private data class LedgerSortRow(
+        val statusOrder: Int,
+        val sortName: String,
+        val state: FileTransferState
+    )
+
+    /**
      * 按状态分组排序重建全量文件台账并写入状态流。
-     * 仅在刷新节拍内被调用（[syncFileLedger] 置脏后），调用频率已被 [TRANSFER_FLUSH_MS] 限制。
+     *
+     * 只做两件必须做的事：排序 + 生成快照，并顺带统计各状态数量（省掉界面侧的 O(n) 分组）。
+     * 两个关键优化：
+     * - 对外快照由 [FileTransferState.progress] 缓存，未变化的条目复用同一个对象，避免每次重建
+     *   都为几万个「原地待命」的文件重新分配（这是海量文件时最主要的 GC 压力）；
+     * - 排序键（状态序号 + 预拼好的名称）在条目创建时就算好，比较时不再做 map 查找与字符串拼接。
+     *
+     * ⚠️ 根因修复（1.0.2「上传过程中闪退」）：必须先冻结再排序。
+     * 排序期间上传协程会并发改写 `status`（连带改写 `statusOrder`），若直接对
+     * `ConcurrentHashMap.values` 排序，同一对象在 TimSort 多趟比较中取值漂移，
+     * 会让 `compare(a,b)` 自相矛盾并抛出
+     * `IllegalArgumentException: Comparison method violates its general contract!`。
+     * 冻结后比较键在排序期间恒定，比较器恢复稳定全序，异常不再发生。
      */
     private fun rebuildLedger() {
-        val ledger = fileTransfers.values.sortedWith(
-            compareBy(
-                { STATUS_SORT_ORDER[it.status] ?: Int.MAX_VALUE },
-                { it.folderName },
-                { it.fileName }
+        // 先冻结：每个 entry 的 statusOrder/sortName 此刻只读一次；
+        // 之后即便原 entry 被并发改写，也不影响本次排序看到的比较键。
+        val rows = ArrayList<LedgerSortRow>(fileTransfers.size)
+        for (entry in fileTransfers.values) {
+            rows += LedgerSortRow(entry.statusOrder, entry.sortName, entry)
+        }
+        val sorted = rows.sortedWith(compareBy({ it.statusOrder }, { it.sortName }))
+        val ledger = ArrayList<FileTransferProgress>(sorted.size)
+        val counts = HashMap<FileTransferStatus, Int>()
+        for (row in sorted) {
+            val entry = row.state
+            ledger += entry.progress()
+            counts[entry.status] = (counts[entry.status] ?: 0) + 1
+        }
+        _state.update { st ->
+            st.copy(
+                fileLedger = ledger,
+                ledgerCounts = counts,
+                ledgerTruncated = ledgerTruncated
             )
-        ).map { it.toProgress() }
-        _state.update { st -> st.copy(fileLedger = ledger) }
+        }
     }
 
-    /** 扫描完成后把全部待备份文件登记进台账（状态=待上传），并立即重建一次总览 */
+    /**
+     * 台账重建间隔按文件数自适应：文件越多，全量排序越贵，节拍越慢。
+     * 台账只是「总览」展示，降频对手感影响很小，却能显著削掉 CPU/内存峰值。
+     */
+    private fun ledgerRebuildIntervalMs(): Long = when {
+        fileTransfers.size > 20_000 -> 2_000L
+        fileTransfers.size > 5_000 -> 1_000L
+        else -> LEDGER_REBUILD_MS
+    }
+
+    /**
+     * 扫描完成后把待备份文件登记进台账（状态=待上传），并立即重建一次总览。
+     *
+     * 文件数超过 [MAX_LEDGER_ENTRIES] 时只登记前 N 个（其余文件照常上传、照常计入进度与统计），
+     * 保证「待同步文件几万个」时台账不会把内存吃满；界面会提示台账已截断。
+     */
     private fun registerPendingFiles(folders: List<BackupFolderEntity>, scans: Map<Long, ScanResult>) {
-        for (folder in folders) {
+        ledgerTruncated = false
+        outer@ for (folder in folders) {
             val scan = scans[folder.id] ?: continue
             for (file in scan.files) {
+                if (fileTransfers.size >= MAX_LEDGER_ENTRIES) {
+                    ledgerTruncated = true
+                    break@outer
+                }
                 val key = "${folder.id}:${file.relativePath}"
                 fileTransfers[key] = FileTransferState(
                     key = key,
                     folderName = folder.displayName,
                     fileName = file.relativePath,
                     totalBytes = file.size,
-                    status = FileTransferStatus.PENDING
+                    initialStatus = FileTransferStatus.PENDING
                 )
             }
         }
@@ -757,29 +991,110 @@ class BackupEngine(
     /**
      * 全量文件台账中的单个文件实时状态（引擎内部可变态）。
      * [uploadedBytes] / [speedBps] 仅由该文件自己的上传协程写入；[status]/[error] 在状态变更时写入。
+     *
+     * 所有可变字段都是「自定义 setter + 版本号」：字段一变就自增 [revision]，
+     * [progress] 只把版本号变过的条目重新生成为对外快照。这样几万个「原地待命」的文件
+     * 在每次台账重建时都不再产生新对象，避免海量文件下持续 GC 导致的掉帧/闪退。
      */
     private class FileTransferState(
         val key: String,
         val folderName: String,
         val fileName: String,
         val totalBytes: Long,
-        @Volatile var status: FileTransferStatus = FileTransferStatus.PENDING,
-        @Volatile var error: String? = null
+        initialStatus: FileTransferStatus = FileTransferStatus.PENDING
     ) {
-        @Volatile var uploadedBytes: Long = 0L
-        @Volatile var speedBps: Long = 0L
+        /** 排序键：预拼好的「文件夹\u0000文件名」，避免排序时反复拼字符串 */
+        val sortName: String = "$folderName\u0000$fileName"
+
+        /** 状态排序优先级，随 [status] 一起更新 */
+        @Volatile
+        var statusOrder: Int = STATUS_SORT_ORDER[initialStatus] ?: Int.MAX_VALUE
+
+        @Volatile
+        var status: FileTransferStatus = initialStatus
+            set(value) {
+                field = value
+                statusOrder = STATUS_SORT_ORDER[value] ?: Int.MAX_VALUE
+                bump()
+            }
+
+        @Volatile
+        var error: String? = null
+            set(value) {
+                field = value
+                bump()
+            }
+
+        @Volatile
+        var uploadedBytes: Long = 0L
+            set(value) {
+                field = value
+                bump()
+            }
+
+        @Volatile
+        var speedBps: Long = 0L
+            set(value) {
+                field = value
+                bump()
+            }
+
+        /** 距上次速度采样累计的字节数，用于按采样窗口折算单文件速度 */
+        var pendingBytes: Long = 0L
+
+        /** 上次速度采样时间；只在条目自己的上传协程里读写，无需同步 */
         var lastTime: Long = System.currentTimeMillis()
 
-        fun toProgress() = FileTransferProgress(
-            key = key,
-            folderName = folderName,
-            fileName = fileName,
-            totalBytes = totalBytes,
-            uploadedBytes = uploadedBytes,
-            speedBytesPerSec = speedBps,
-            status = status,
-            error = error
-        )
+        /**
+         * 原子累加一个上传分块，并按采样窗口折算单文件速度。
+         * [uploadedBytes]/[pendingBytes]/[speedBps]/[lastTime] 只经此方法写入，
+         * 保证多个分块回调并发抵达时不会丢失字节增量。
+         */
+        @Synchronized
+        fun addChunk(delta: Long) {
+            uploadedBytes += delta
+            pendingBytes += delta
+            val now = System.currentTimeMillis()
+            val dtMs = now - lastTime
+            if (dtMs >= MIN_FILE_SPEED_WINDOW_MS) {
+                speedBps = pendingBytes * 1000L / dtMs
+                pendingBytes = 0L
+                lastTime = now
+            }
+        }
+
+        /** 变更版本号：仅由本条目自己的协程递增（该文件不上传时不会有其他写入者） */
+        @Volatile
+        private var revision: Int = 0
+
+        @Volatile
+        private var snapshot: FileTransferProgress? = null
+
+        @Volatile
+        private var snapshotRevision: Int = -1
+
+        private fun bump() {
+            revision += 1
+        }
+
+        /** 对外快照：内容未变化时复用上一次的对象，避免海量文件下的重复分配 */
+        fun progress(): FileTransferProgress {
+            val cached = snapshot
+            if (cached != null && snapshotRevision == revision) return cached
+            val fresh = FileTransferProgress(
+                key = key,
+                folderName = folderName,
+                fileName = fileName,
+                totalBytes = totalBytes,
+                uploadedBytes = uploadedBytes,
+                speedBytesPerSec = speedBps,
+                status = status,
+                error = error
+            )
+            snapshot = fresh
+            snapshotRevision = revision
+            return fresh
+        }
     }
 
     /**
@@ -793,19 +1108,17 @@ class BackupEngine(
     // 状态更新辅助
     // ==================================================================
 
-    /** 一个文件处理结束后推进整体与文件夹的「文件数」计数（不含字节，字节由增量累加管理） */
+    /**
+     * 一个文件处理结束后推进整体与文件夹的「文件数」计数（不含字节，字节由增量累加管理）。
+     *
+     * 只做原子累加，不直接改状态流：海量小文件时「每文件一次状态发射」会带来几万次无谓的
+     * 整屏重组，这里统一由 [flushTick] 按节拍合入（见 [pendingProcessedFiles] 字段说明）。
+     */
     private fun advanceFile(folderId: Long, skipped: Boolean = false) {
-        _state.update { st ->
-            st.copy(
-                processedFiles = st.processedFiles + 1,
-                folders = st.folders.map {
-                    if (it.folderId != folderId) it
-                    else it.copy(
-                        processedFiles = it.processedFiles + 1,
-                        skippedCount = if (skipped) it.skippedCount + 1 else it.skippedCount
-                    )
-                }
-            )
+        pendingProcessedFiles.incrementAndGet()
+        pendingFolderProcessed.computeIfAbsent(folderId) { AtomicInteger(0) }.incrementAndGet()
+        if (skipped) {
+            pendingFolderSkipped.computeIfAbsent(folderId) { AtomicInteger(0) }.incrementAndGet()
         }
     }
 
@@ -827,6 +1140,13 @@ class BackupEngine(
         }
     }
 
+    /**
+     * 追加一条实时日志。
+     *
+     * 每个文件都会产生日志（成功/跳过/失败），几十万个文件就是几十万次调用；
+     * 这里只把条目塞进无锁队列（id 与时间戳在入队前算好，保证顺序与时刻准确），
+     * 由 [flushTick] 每拍成批合入状态流——发射次数从 O(文件数) 降到 O(节拍数)。
+     */
     private fun appendLog(
         level: LogLevel,
         folderName: String,
@@ -834,11 +1154,10 @@ class BackupEngine(
         message: String,
         channel: TransferChannel? = activeChannel
     ) {
-        // id 在 transform 之外生成，避免 StateFlow.update 重试时重复自增
-        val id = logIdGen.incrementAndGet()
-        _state.update { st ->
-            val entry = LogEntry(
-                id = id,
+        pendingLogs.add(
+            LogEntry(
+                // id 在入队前生成，避免批量合入时重复自增
+                id = logIdGen.incrementAndGet(),
                 time = System.currentTimeMillis(),
                 level = level,
                 folderName = folderName,
@@ -846,13 +1165,7 @@ class BackupEngine(
                 message = message,
                 channel = channel
             )
-            val logs = if (st.logs.size >= MAX_LOGS) {
-                st.logs.subList(st.logs.size - MAX_LOGS + 1, st.logs.size) + entry
-            } else {
-                st.logs + entry
-            }
-            st.copy(logs = logs)
-        }
+        )
     }
 
     private fun describeScanError(t: Throwable): String = when (t) {
@@ -1018,8 +1331,21 @@ class BackupEngine(
         const val TRANSFER_FLUSH_MS = 100L
 
         /** 全量台账重建的最小间隔（毫秒）：把海量文件下的全量排序从 ~10 次/秒限流到 ≤2 次/秒，
-         *  防止长备份时内存/CPU 暴涨导致闪退；实时字节进度仍由 10Hz 的 [flushTransferState] 负责。 */
+         *  防止长备份时内存/CPU 暴涨导致闪退；实时字节进度仍由 10Hz 的 [flushTick] 负责。 */
         const val LEDGER_REBUILD_MS = 500L
+
+        /** 单文件速度的采样窗口（毫秒）：小于该窗口的分块先累计，到窗口结束再折算速率 */
+        const val MIN_FILE_SPEED_WINDOW_MS = 200L
+
+        /** 台账最多跟踪的文件数。文件再多也照常上传、照常计入进度与统计，
+         *  只是「文件传输总览」不再逐个列出，避免台账把内存吃满（界面会提示已截断）。 */
+        const val MAX_LEDGER_ENTRIES = 20_000
+
+        /** 上传批次大小 = 并发数 × 该倍数（见 [uploadBatchSize]） */
+        const val UPLOAD_BATCH_MULTIPLIER = 4
+
+        /** 上传批次下限，保证并发度较低时也有足够多的文件同时在传 */
+        const val MIN_UPLOAD_BATCH = 8
 
         /** 文件台账分组排序优先级：上传中 > 待上传 > 上传失败 > 已上传 > 已跳过 */
         val STATUS_SORT_ORDER = mapOf(

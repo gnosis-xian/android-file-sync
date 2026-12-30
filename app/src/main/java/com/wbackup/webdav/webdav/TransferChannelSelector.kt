@@ -2,6 +2,7 @@ package com.wbackup.webdav.webdav
 
 import com.wbackup.webdav.data.prefs.ServerConfig
 import com.wbackup.webdav.domain.model.TransferChannel
+import kotlinx.coroutines.CancellationException
 
 /**
  * 一次通道选择的结果：选中的通道、实际使用的 URL，以及连接测试结论。
@@ -42,8 +43,15 @@ object TransferChannelSelector {
                 password = config.password,
                 allowSelfSignedCert = config.allowSelfSignedCert
             )
-            val result = runCatching { WebDavClient(probe).use { it.testConnection() } }
-                .getOrNull()
+            // 不能用 runCatching().getOrNull()：它会连同 CancellationException 一起吞掉，
+            // 导致备份取消时仍在继续探测下一个通道。
+            val result = try {
+                WebDavClient(probe).use { it.testConnection() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                null
+            }
             if (result != null && result.success) {
                 return candidate.copy(message = result.message)
             }

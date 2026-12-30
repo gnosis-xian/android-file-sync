@@ -53,4 +53,10 @@ class FormatterTest {
         assertEquals("从未", Formatter.dateTime(0))
         assertEquals("从未备份", Formatter.relative(null))
     }
+
+    @Test
+    fun `未来时间不显示负数分钟前`() {
+        // 设备时钟回拨或备份记录时间异常偏未来时，应显示「刚刚」而非「-5 分钟前」
+        assertEquals("刚刚", Formatter.relative(System.currentTimeMillis() + 5 * 60_000))
+    }
 }

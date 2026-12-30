@@ -157,6 +157,8 @@ class WebDavClient(
                 else -> ConnectionTestResult(true, "连接成功（DAV：$dav）")
             }
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (t: Throwable) {
         ConnectionTestResult(false, WebDavException.fromThrowable(t, "连接测试").userMessage)
     }

@@ -7,12 +7,12 @@ import com.wbackup.webdav.data.prefs.ServerConfig
 import com.wbackup.webdav.webdav.ConnectionTestResult
 import com.wbackup.webdav.webdav.WebDavClient
 import com.wbackup.webdav.webdav.TransferChannelSelector
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlin.io.use
 
 /**
  * 服务器配置 ViewModel：维护表单字段、测试连接、保存到 DataStore。
@@ -41,7 +41,15 @@ class ServerConfigViewModel(container: AppContainer) : ViewModel() {
     private val _testResult = MutableStateFlow<ConnectionTestResult?>(null)
     val testResult: StateFlow<ConnectionTestResult?> = _testResult.asStateFlow()
 
-    /** 把已保存配置灌入表单字段（屏幕首次组合时调用） */
+    init {
+        // 只在 ViewModel 创建时读取一次已保存配置灌入表单：
+        // 不能跟着 config Flow 反复 loadFrom——DataStore 异步发射若晚于用户输入，
+        // 「表单全空才加载」的判断会失效并覆盖用户刚输入的内容；
+        // 反过来，把保存后的配置重新灌回表单也会冲掉用户正在编辑的字段。
+        viewModelScope.launch { loadFrom(repo.currentServerConfig()) }
+    }
+
+    /** 把已保存配置灌入表单字段（仅初始化时调用一次） */
     fun loadFrom(cfg: ServerConfig) {
         _internalUrl.value = cfg.internalUrl
         _externalUrl.value = cfg.externalUrl
@@ -67,21 +75,29 @@ class ServerConfigViewModel(container: AppContainer) : ViewModel() {
     fun testConnection() = viewModelScope.launch {
         _testing.value = true
         _testResult.value = null
-        val result = try {
+        try {
             val choice = TransferChannelSelector.select(currentConfig())
-            if (choice != null) {
+            _testResult.value = if (choice != null) {
                 ConnectionTestResult(true, "「${choice.channel.label}」通道连接成功（${choice.url}）")
             } else {
                 ConnectionTestResult(false, "内网与外网地址均无法连接，请检查地址、账号或网络")
             }
+        } catch (e: CancellationException) {
+            throw e // 页面退出导致协程取消时不应把它伪装成连接失败
         } catch (t: Throwable) {
-            ConnectionTestResult(false, "连接测试异常：${t.message ?: t.javaClass.simpleName}")
+            _testResult.value = ConnectionTestResult(false, "连接测试异常：${t.message ?: t.javaClass.simpleName}")
+        } finally {
+            _testing.value = false
         }
-        _testResult.value = result
-        _testing.value = false
     }
 
-    fun save() = viewModelScope.launch {
+    /**
+     * 保存配置，落库完成后再回调 [onSaved]。
+     * 不能「调用 save 后立即在屏幕侧 onBack」：屏幕出栈会回收 ViewModel、
+     * 取消 viewModelScope 中尚未完成的 DataStore/Keystore 写入，造成保存静默丢失。
+     */
+    fun save(onSaved: () -> Unit = {}) = viewModelScope.launch {
         repo.saveServerConfig(currentConfig())
+        onSaved()
     }
 }

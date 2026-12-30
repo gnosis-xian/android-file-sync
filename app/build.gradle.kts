@@ -26,8 +26,10 @@ android {
         applicationId = "com.wbackup.webdav"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        // 改动即提版本号：Android 要求升级包的 versionCode 不低于已安装版本，
+        // 否则会以 INSTALL_FAILED_VERSION_DOWNGRADE 拒绝安装。
+        versionCode = 5
+        versionName = "1.0.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -54,8 +56,16 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
-            applicationIdSuffix = ".debug"
+            // 刻意 **不** 加 .debug 后缀：debug 与 release 共用同一个 applicationId
+            //（com.wbackup.webdav），任意一次构建都能「覆盖升级」到同一个应用，
+            // 而不会装出第二个图标、也不会把配置与备份记录拆成两份。
             versionNameSuffix = "-debug"
+            // 若提供了项目签名（keystore.properties），debug 也用同一把密钥签名：
+            // Android 要求升级包的签名与已安装应用完全一致，用默认 debug 密钥
+            // 签出来的包无法覆盖安装此前用正式密钥签名的应用。
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         release {
             isMinifyEnabled = true
@@ -149,6 +159,11 @@ dependencies {
     implementation(libs.okhttp.logging)
 
     implementation(libs.kotlinx.coroutines.android)
+
+    // 崩溃上报（Bugly）：Java/ANR 崩溃 + native 崩溃。注意其 AAR 未自带混淆规则，
+    // 见 proguard-rules.pro 里的 keep（否则 R8 精简后上报会静默失效）。
+    implementation(libs.bugly.crashreport)
+    implementation(libs.bugly.nativecrashreport)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

@@ -18,9 +18,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.launchIn
-import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.sample
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -51,7 +50,15 @@ class BackupForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CANCEL -> {
-                container.backupEngine.requestCancel()
+                if (container.backupEngine.isRunning) {
+                    container.backupEngine.requestCancel()
+                } else {
+                    // 没有在跑的任务（例如通知残留、或任务刚结束）：直接收摊。
+                    // 否则这次 startService 会把服务拉起来并立起前台通知，却没有任何任务
+                    // 走到 invokeOnCompletion 去收尾，通知会永远挂在通知栏上。
+                    stopForegroundCompat()
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
 
@@ -71,6 +78,13 @@ class BackupForegroundService : Service() {
         // 已结束（含失败）则允许重新进入，确保「立即备份」必定重新执行。
         if (container.backupEngine.isRunning) {
             Log.w(TAG, "备份任务已在运行，忽略重复启动")
+            // 若本服务并未承担该任务（例如自动备份 Worker 正在执行），onCreate 已立起前台通知，
+            // 这里没有 backupJob 会走到 invokeOnCompletion 收尾，必须主动撤掉通知并停止服务，
+            // 否则通知栏会永久残留一条「正在备份」。
+            if (backupJob?.isActive != true) {
+                stopForegroundCompat()
+                stopSelf()
+            }
             return
         }
         if (folderIds.isEmpty()) {
@@ -97,15 +111,18 @@ class BackupForegroundService : Service() {
 
     /** 把引擎状态同步到通知栏，1 秒采样一次即可，过快刷新反而掉帧 */
     private fun observeStateForNotification() {
-        container.backupEngine.state
-            .sample(NOTIFICATION_REFRESH_MS)
-            .onEach { state ->
-                if (state.phase == SessionPhase.IDLE || state.phase == SessionPhase.FINISHED) return@onEach
+        scope.launch {
+            while (isActive) {
+                delay(NOTIFICATION_REFRESH_MS)
+                val state = container.backupEngine.state.value
+                if (state.phase == SessionPhase.IDLE || state.phase == SessionPhase.FINISHED) continue
                 runCatching {
-                    startForegroundCompat(Notifications.buildProgressNotification(this, state))
+                    startForegroundCompat(
+                        Notifications.buildProgressNotification(this@BackupForegroundService, state)
+                    )
                 }
             }
-            .launchIn(scope)
+        }
     }
 
     private fun startForegroundCompat(notification: android.app.Notification) {

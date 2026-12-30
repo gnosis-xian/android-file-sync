@@ -129,7 +129,12 @@ data class BackupSessionState(
     /** 待处理文件的字节总量（扫描阶段统计得出） */
     val totalBytes: Long = 0L,
 
-    /** 已处理字节：含跳过文件的字节数，用于估算整体进度与剩余时间 */
+    /**
+     * 已处理字节：**所有已处理完的文件**的字节数之和（含跳过与失败的文件），
+     * 与 [processedFiles] 同口径，用于整体进度与剩余时间——否则增量备份（大量跳过）
+     * 或存在失败文件时，进度条会永远走不到 100%。
+     * 真正通过网络成功传输的字节数见 [uploadedBytes]。
+     */
     val processedBytes: Long = 0L,
 
     /** 真正通过网络传输的字节数 */
@@ -158,6 +163,18 @@ data class BackupSessionState(
 
     /** 全量文件传输台账（含待上传/上传中/已上传/失败/跳过），按状态分组排序，供进度页分页展示 */
     val fileLedger: List<FileTransferProgress> = emptyList(),
+
+    /**
+     * 台账各状态的数量。由引擎在重建台账时顺带算出（O(n) 只在重建节拍发生一次），
+     * 免得界面每次重组都对着几万条台账做一遍分组统计。
+     */
+    val ledgerCounts: Map<FileTransferStatus, Int> = emptyMap(),
+
+    /**
+     * 台账是否被截断：待备份文件数超过引擎的跟踪上限时，
+     * 「文件传输总览」只列出前 N 个（上传与统计仍然覆盖全部文件）。
+     */
+    val ledgerTruncated: Boolean = false,
 
     /** 当前总上传速度（字节/秒），用于进度页顶部汇总展示 */
     val totalSpeedBytesPerSec: Long = 0L

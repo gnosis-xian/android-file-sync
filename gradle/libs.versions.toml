@@ -20,6 +20,8 @@ androidxTestRunner = "1.6.2"
 uiAutomator = "2.3.0"
 espresso = "3.6.1"
 kxml2 = "2.3.0"
+bugly = "4.1.9"
+buglyNative = "3.9.2"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -62,6 +64,10 @@ androidx-room-testing = { group = "androidx.room", name = "room-testing", versio
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "coroutines" }
 # 仅测试用：为 JVM 提供 XmlPullParser 实现（Android 运行时已内置同款 KXmlParser）
 kxml2 = { group = "net.sf.kxml", name = "kxml2", version.ref = "kxml2" }
+
+# 崩溃上报：crashreport 抓 Java/ANR 崩溃，nativecrashreport 抓 native（SIGSEGV 等）崩溃
+bugly-crashreport = { group = "com.tencent.bugly", name = "crashreport", version.ref = "bugly" }
+bugly-nativecrashreport = { group = "com.tencent.bugly", name = "nativecrashreport", version.ref = "buglyNative" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

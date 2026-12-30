@@ -10,8 +10,16 @@ import androidx.work.WorkerParameters
 import com.wbackup.webdav.BackupApp
 import com.wbackup.webdav.backup.BackupSessionState
 import com.wbackup.webdav.domain.model.BackupTrigger
+import com.wbackup.webdav.domain.model.SessionPhase
 import com.wbackup.webdav.service.Notifications
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * 定时自动备份任务，对应需求「六、自动定时备份」。
@@ -57,11 +65,29 @@ class AutoBackupWorker(
             runCatching { setForeground(buildForegroundInfo()) }
                 .onFailure { Log.w(TAG, "无法进入前台执行模式，继续以普通后台任务运行", it) }
 
-            val summary = container.backupEngine.run(folders.map { it.id }, BackupTrigger.AUTO)
-            if (summary != null) {
-                Notifications.showResultNotification(applicationContext, summary)
+            // 自动备份也要刷新进度通知：手动备份有前台服务负责同步，自动备份没有，
+            // 不刷的话通知栏会从头到尾停在 0%/「正在扫描本地文件…」。
+            // 注意 CoroutineWorker 只是持有 coroutineContext、并非 CoroutineScope，
+            // 所以这里自建一个子作用域，doWork 收尾时一并取消，避免协程泄漏。
+            val notifierScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            notifierScope.launch {
+                while (isActive) {
+                    delay(NOTIFICATION_REFRESH_MS)
+                    val state = container.backupEngine.state.value
+                    if (state.phase == SessionPhase.IDLE || state.phase == SessionPhase.FINISHED) continue
+                    runCatching { setForeground(buildForegroundInfo()) }
+                }
             }
-            Result.success()
+
+            try {
+                val summary = container.backupEngine.run(folders.map { it.id }, BackupTrigger.AUTO)
+                if (summary != null) {
+                    Notifications.showResultNotification(applicationContext, summary)
+                }
+                Result.success()
+            } finally {
+                notifierScope.cancel()
+            }
         } catch (e: CancellationException) {
             // 系统因约束不满足（断开 Wi-Fi、拔掉充电线）撤销了任务，下个周期再试
             Log.i(TAG, "自动备份被系统中断，等待下次调度")
@@ -92,5 +118,8 @@ class AutoBackupWorker(
 
     companion object {
         private const val TAG = "AutoBackupWorker"
+
+        /** 进度通知的刷新节拍（毫秒），与手动备份的前台服务保持一致 */
+        private const val NOTIFICATION_REFRESH_MS = 1000L
     }
 }
